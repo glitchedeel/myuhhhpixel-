@@ -1,9 +1,10 @@
 --[[
     Anime Pixel Defense Hub
-    Match:         auto start / skip / 3x speed, anti AFK, auto replay / leave / next act
-    Macro:         record + play (place, upgrade, sell, targeting, abilities)
-    Auto Play:     place around a point on the track, upgrade by priority, sell
-    Custom Traits: swap the traits of your equipped units
+    Match:           auto start / skip / 3x speed, anti AFK, auto replay / leave / next act
+    Macro:           record + play (place, upgrade, sell, targeting, abilities)
+    Auto Play:       place around a point on the track, upgrade by priority, sell
+    Custom Traits:   swap the traits of your equipped units
+    Deal or No Deal: auto floors, deals and new runs, its own auto play, traits per slot, your own units
     UI: Obsidian (local copy in workspace, GitHub fallback)
 ]]
 
@@ -126,6 +127,7 @@ end
 
 local function inRun() return G.state == "playing" and not G.tutorial end
 local function isPvp() return G.runVariant == "pvp" end
+local function isDond() return G.runVariant == "dond" end -- on a floor of Deal or No Deal
 local function wave() return G.wave or 0 end
 
 -- Which run this is and how far into the current wave it is, in game
@@ -165,8 +167,9 @@ local function unitName(id)
 end
 
 -- unit ids: what you brought into this run, or what's equipped in the menu
+-- (Deal or No Deal hands out its own units, those are on its tab)
 local function loadout()
-    if G.state == "playing" then return G.loadout or {} end
+    if G.state == "playing" and not isDond() then return G.loadout or {} end
     local ok, list = pcall(CS.ownedLoadout)
     return ok and type(list) == "table" and list or {}
 end
@@ -275,6 +278,7 @@ local Tabs = {
     Macro = Window:AddTab("Macro", "list-video"),
     Auto = Window:AddTab("Auto Play", "bot"),
     Traits = Window:AddTab("Custom Traits", "sparkles"),
+    Dond = Window:AddTab("Deal or No Deal", "dices"),
     Settings = Window:AddTab("Settings", "settings"),
 }
 
@@ -289,7 +293,7 @@ end
 local function savedState()
     local ok, d = pcall(function() return HttpService:JSONDecode(readfile(AUTOSAVE)) end)
     d = ok and type(d) == "table" and d or {}
-    return { t = d.t or {}, o = d.o or {}, traits = d.traits or {} }
+    return { t = d.t or {}, o = d.o or {}, traits = d.traits or {}, dond = d.dond or {} }
 end
 
 ------------------------------------------------------------------------
@@ -367,6 +371,7 @@ do
     M:AddToggle("AutoSkip", { Text = "Auto skip wave", Default = false,
         Tooltip = "Skips the break between waves, and the rest of a wave as soon as the game allows it" })
     M:AddToggle("AutoSpeed", { Text = "Auto 3x speed", Default = false })
+    M:AddLabel("Deal or No Deal has its own switches for these three, on its tab.", true)
     M:AddToggle("AntiAFK", { Text = "Anti AFK", Default = true,
         Tooltip = "Stops Roblox from disconnecting you after 20 minutes without input" })
     M:AddDivider()
@@ -433,14 +438,17 @@ conn(LP.Idled, function(idleFor)
     end)
 end)
 
+-- the switch of the tab that's in charge of this run
+local function modeT(name) return T((isDond() and "Dond" or "") .. name) end
+
 -- presses SKIP like you would: once per break and once per wave
 local function autoSkip()
     local key = ("%d %d %s"):format(Run.id, wave(), tostring(G.waveActive))
     if Match.pressed == key or G.talking then return end
     local ready
     if not G.waveActive then
-        ready = T(wave() == 0 and "AutoStart" or "AutoSkip") and (G.waveTimer or 0) > 0
-    elseif T("AutoSkip") and wave() < waveCount() then
+        ready = modeT(wave() == 0 and "AutoStart" or "AutoSkip") and (G.waveTimer or 0) > 0
+    elseif modeT("AutoSkip") and wave() < waveCount() then
         local after = CS.Config.waveSkipAfter
         ready = (G.waveGame or 0) >= (after and after(G.runVariant, G.runMap) or CS.WAVE_SKIP_EARLY or 15)
     end
@@ -455,7 +463,7 @@ loop(0.2, function()
     autoSkip()
     -- (the host sets a squad's speed, and world bosses stay at x1)
     local top = CS.Config.MaxGameSpeed
-    if T("AutoSpeed") and (G.speed or 1) < top and not CS.guest and not (CS.wbFight and CS.wbFight()) then
+    if modeT("AutoSpeed") and (G.speed or 1) < top and not CS.guest and not (CS.wbFight and CS.wbFight()) then
         G.speed = top
         if CS.speedButton then CS.speedButton.Text = "x" .. top end
         if CS.squad then asGame(CS.squadSend, "speed", top) end
@@ -912,7 +920,6 @@ end)
 -- gate (100%), turns included. Units go around the point you pick on it,
 -- closest spots first.
 local MAX_ROWS = 30
-local Auto = { noSpot = {} }
 
 local function fieldWidth() return CS.fieldW or CS.VW end
 
@@ -922,214 +929,301 @@ local function trackPoint(pct)
     return math.clamp(x, 0, fieldWidth()), y
 end
 
-local function areaRadius() return 25 + 1.75 * (O("PlaceCoverage") or 30) end
-
--- The closest free spot to the chosen point. If the area has none left it
--- widens step by step, so units still end up as near as possible.
-local function findSpot(id)
-    local stats = CS.Towers[id].stats
-    local hillOnly = stats.requiresHill and CS.isOnHill
-    local cx, cy = trackPoint(O("PlaceAlong") or 30)
-    local side, radius, width = O("PlaceSide") or 20, areaRadius(), fieldWidth()
-    while true do
-        local bx, by, best
-        for x = math.max(12, math.ceil(cx - radius)), math.min(width - 12, math.floor(cx + radius)), 3 do
-            for y = math.max(36, math.ceil(cy - radius)), math.min(216, math.floor(cy + radius)), 3 do
-                local d = (x - cx) ^ 2 + (y - cy) ^ 2
-                if d <= radius * radius and (not best or d < best) and (CS.distToPath(x, y)) >= side
-                    and CS.canPlace(x, y, true) and (not hillOnly or CS.isOnHill(x, y)) then
-                    bx, by, best = x, y, d
-                end
-            end
-        end
-        if best then return bx, by end
-        if radius > width then return nil end
-        radius = radius * 1.5 + 10
-    end
-end
-
-local function clearArea()
-    if Hub.Area then Hub.Area:Destroy() Hub.Area = nil end
-end
-
--- the chosen point and the area around it, drawn on the field
-local function drawArea()
-    clearArea()
-    if not T("PlaceArea") or not inRun() then return end
-    local x, y = trackPoint(O("PlaceAlong") or 30)
-    local holder = Instance.new("Frame")
-    holder.Name = "APDHubArea"
-    holder.Size = UDim2.fromScale(1, 1)
-    holder.BackgroundTransparency = 1
-    local function circle(radius, color, transparency)
-        local c = Instance.new("Frame")
-        c.AnchorPoint = Vector2.new(0.5, 0.5)
-        c.Position, c.Size = CS.P(x, y), CS.P(radius * 2, radius * 2)
-        c.BackgroundColor3, c.BackgroundTransparency, c.BorderSizePixel = color, transparency, 0
-        local round = Instance.new("UICorner")
-        round.CornerRadius = UDim.new(1, 0)
-        round.Parent = c
-        c.Parent = holder
-    end
-    circle(areaRadius(), Color3.fromRGB(80, 200, 255), 0.75)
-    circle(4, Color3.fromRGB(255, 255, 255), 0.1)
-    holder.Parent = CS.rangeLayer
-    Hub.Area = holder
-    Auto.drawnFor = Run.id
-end
-
--- Slots: "BLOODEDGE 1", "BLOODEDGE 2", ... one per copy you want placed.
--- The Nth one placed fills slot N.
-local function limitId(id) return "Limit_" .. id end
-local slotUnit = {}
-local function slotList()
-    local list = {}
-    for _, id in ipairs(loadout()) do
-        for k = 1, O(limitId(id)) or 0 do
-            local slot = unitName(id) .. " " .. k
-            slotUnit[slot] = { id = id, k = k }
-            table.insert(list, slot)
-        end
-    end
-    return list
-end
-
--- the slots in the order picked in a list of rows, any others last
-local function rowOrder(prefix, slots)
-    local valid, seen, order = {}, {}, {}
-    for _, s in ipairs(slots) do valid[s] = true end
-    for i = 1, MAX_ROWS do
-        local v = O(prefix .. i)
-        if v and valid[v] and not seen[v] then seen[v] = true table.insert(order, v) end
-    end
-    for _, s in ipairs(slots) do
-        if not seen[s] then seen[s] = true table.insert(order, s) end
-    end
-    return order
-end
-local function priorityOrder() return rowOrder("Prio", slotList()) end
-
--- false = not enough money for it yet
-local function autoPlace(id)
-    if G.money < CS.placeCost(id, CS.Towers[id].stats) then return false end
-    local x, y = findSpot(id)
-    local unit, why = nil, "spot"
-    if x then unit, why = placeUnit(id, x, y) end
-    if not unit and (why == "spot" or why == "refused") then Auto.noSpot[id] = os.clock() end -- again in 5 s
-    return why ~= "money"
-end
-
--- one step: a place, an upgrade, or wait for money
-local function autoStep()
-    local doPlace, doUp = T("AutoPlace"), T("AutoUpgrade")
-    if not (doPlace or doUp) or not inRun() or isPvp() or Mac.playing or Auto.sold == Run.id then return end
-    if CS.conveyorRun and CS.conveyorRun() then return end
-    local anyUnit, allFirst, ownOrder = T("PlaceAny"), T("PlaceAllFirst"), T("PlaceOrder")
-    local order, have = priorityOrder(), {}
-    for _, t in ipairs(myUnits()) do
-        have[t.id] = have[t.id] or {}
-        table.insert(have[t.id], t)
-    end
-    local function copy(id, k) return have[id] and have[id][k] end
-    local function canPlaceNow(id, k)
-        return k <= placeLimit(id) and os.clock() - (Auto.noSpot[id] or -10) > 5
-    end
-
-    -- Units still to place, first one first. In your own placement order the
-    -- 2nd row of a unit is its 2nd copy, whatever number that row shows.
-    local left, rowsOf = {}, {}
-    if doPlace then
-        for _, slot in ipairs(ownOrder and rowOrder("Order", order) or order) do
-            local id, k = slotUnit[slot].id, slotUnit[slot].k
-            rowsOf[id] = (rowsOf[id] or 0) + 1
-            if ownOrder then k = rowsOf[id] end
-            if not copy(id, k) and canPlaceNow(id, k) then table.insert(left, id) end
-        end
-    end
-    if anyUnit or allFirst then
-        for _, id in ipairs(left) do
-            if autoPlace(id) or not anyUnit then return end
-        end
-        if allFirst and left[1] then return end -- can't afford any of them yet
-    end
-    for _, slot in ipairs(order) do
-        local s = slotUnit[slot]
-        local t = copy(s.id, s.k)
-        if t then
-            if doUp and upgradeUnit(t) ~= nil then return end -- done, or saving for it
-        elseif left[1] and not anyUnit and canPlaceNow(s.id, s.k) then
-            return autoPlace(left[1])
-        end
-    end
-end
-
 local function sellAll()
     for _, t in ipairs(myUnits()) do sellUnit(t) end
 end
 
-do
-    local P = Tabs.Auto:AddLeftGroupbox("Placement", "map-pinned")
-    P:AddToggle("AutoPlace", { Text = "Auto place", Default = false })
-    P:AddToggle("PlaceAny", { Text = "Place any available", Default = false,
+-- The hub has two auto plays that share nothing but this code: the one on this
+-- tab for normal runs, and the one on the Deal or No Deal tab for that mode.
+--   tab, title  where its boxes go, and what's in front of their names
+--   about       what it's for, in the menu; elsewhere = shown in other runs
+--   pre         in front of the names its settings are saved under
+--   mine()      true while the run being played is its job
+--   team()      { key, id } per unit; a key stays when the unit in it changes
+--   most(u)     how many copies of a unit can be placed
+--   placeAny    true = "Place any available" starts out on
+-- and for a team that changes during a run:
+--   unitOf(t)   which unit of the team a placed one counts as
+--   busy()      true while it has to wait
+--   memory      counts and orders by key, so that a slot that's away for a
+--               while finds its settings again when it's back
+local function newAutoPlay(cfg)
+    local Auto = { noSpot = {} }
+    local pre, memory = cfg.pre, cfg.memory
+    local function on(name) return T(pre .. name) end
+    local function val(name) return O(pre .. name) end
+    local function playing() return inRun() and cfg.mine() end
+
+    local function areaRadius() return 25 + 1.75 * (val("PlaceCoverage") or 30) end
+
+    -- The closest free spot to the chosen point. If the area has none left it
+    -- widens step by step, so units still end up as near as possible.
+    local function findSpot(id)
+        local stats = CS.Towers[id].stats
+        local hillOnly = stats.requiresHill and CS.isOnHill
+        local cx, cy = trackPoint(val("PlaceAlong") or 30)
+        local side, radius, width = val("PlaceSide") or 20, areaRadius(), fieldWidth()
+        while true do
+            local bx, by, best
+            for x = math.max(12, math.ceil(cx - radius)), math.min(width - 12, math.floor(cx + radius)), 3 do
+                for y = math.max(36, math.ceil(cy - radius)), math.min(216, math.floor(cy + radius)), 3 do
+                    local d = (x - cx) ^ 2 + (y - cy) ^ 2
+                    if d <= radius * radius and (not best or d < best) and (CS.distToPath(x, y)) >= side
+                        and CS.canPlace(x, y, true) and (not hillOnly or CS.isOnHill(x, y)) then
+                        bx, by, best = x, y, d
+                    end
+                end
+            end
+            if best then return bx, by end
+            if radius > width then return nil end
+            radius = radius * 1.5 + 10
+        end
+    end
+
+    function Auto.clearArea()
+        if Auto.area then Auto.area:Destroy() Auto.area = nil end
+    end
+
+    -- the chosen point and the area around it, drawn on the field
+    local function drawArea()
+        Auto.clearArea()
+        if not on("PlaceArea") or not playing() then return end
+        local x, y = trackPoint(val("PlaceAlong") or 30)
+        local holder = Instance.new("Frame")
+        holder.Name = "APDHubArea"
+        holder.Size = UDim2.fromScale(1, 1)
+        holder.BackgroundTransparency = 1
+        local function circle(radius, color, transparency)
+            local c = Instance.new("Frame")
+            c.AnchorPoint = Vector2.new(0.5, 0.5)
+            c.Position, c.Size = CS.P(x, y), CS.P(radius * 2, radius * 2)
+            c.BackgroundColor3, c.BackgroundTransparency, c.BorderSizePixel = color, transparency, 0
+            local round = Instance.new("UICorner")
+            round.CornerRadius = UDim.new(1, 0)
+            round.Parent = c
+            c.Parent = holder
+        end
+        circle(areaRadius(), Color3.fromRGB(80, 200, 255), 0.75)
+        circle(4, Color3.fromRGB(255, 255, 255), 0.1)
+        holder.Parent = CS.rangeLayer
+        Auto.area = holder
+        Auto.drawnFor = Run.id
+    end
+
+    -- Slots: "BLOODEDGE 1", "BLOODEDGE 2", ... one per copy you want placed.
+    -- The Nth one placed fills slot N. In a team that changes they're called
+    -- "S2#1" (slot 2, copy 1), and the menu shows the unit's name for it.
+    local slotUnit = {}
+    local function slotLabel(slot)
+        local s = slotUnit[slot]
+        return s and unitName(s.id) .. " " .. s.k or slot
+    end
+    local function copies(u) -- how many of it you want
+        if not memory then return val("Limit_" .. u.key) or 0 end
+        local most = cfg.most(u)
+        return math.min(memory.count[u.key] or most, most)
+    end
+    local function slotList()
+        local list = {}
+        for _, u in ipairs(cfg.team()) do
+            for k = 1, copies(u) do
+                local slot = memory and u.key .. "#" .. k or unitName(u.id) .. " " .. k
+                slotUnit[slot] = { id = u.id, k = k }
+                table.insert(list, slot)
+            end
+        end
+        return list
+    end
+
+    -- the slots in the order picked in a list of rows, any others last
+    local function rowOrder(list, slots)
+        local valid, seen, order = {}, {}, {}
+        for _, s in ipairs(slots) do valid[s] = true end
+        local kept = memory and memory[list]
+        for i = 1, kept and #kept or MAX_ROWS do
+            local v
+            if kept then v = kept[i] else v = val(list .. i) end
+            if v and valid[v] and not seen[v] then seen[v] = true table.insert(order, v) end
+        end
+        for _, s in ipairs(slots) do
+            if not seen[s] then seen[s] = true table.insert(order, s) end
+        end
+        return order
+    end
+    local function priorityOrder() return rowOrder("Prio", slotList()) end
+
+    -- false = not enough money for it yet
+    local function autoPlace(id)
+        if G.money < CS.placeCost(id, CS.Towers[id].stats) then return false end
+        local x, y = findSpot(id)
+        local unit, why = nil, "spot"
+        if x then unit, why = placeUnit(id, x, y) end
+        if not unit and (why == "spot" or why == "refused") then Auto.noSpot[id] = os.clock() end -- again in 5 s
+        return why ~= "money"
+    end
+
+    -- one step: a place, an upgrade, or wait for money
+    function Auto.step()
+        local doPlace, doUp = on("AutoPlace"), on("AutoUpgrade")
+        if not (doPlace or doUp) or not playing() or isPvp() or Mac.playing or Auto.sold == Run.id then return end
+        if CS.conveyorRun and CS.conveyorRun() then return end
+        if cfg.busy and cfg.busy() then return end
+        local anyUnit, allFirst, ownOrder = on("PlaceAny"), on("PlaceAllFirst"), on("PlaceOrder")
+        local order, have = priorityOrder(), {}
+        local units = myUnits()
+        if cfg.unitOf then table.sort(units, function(a, b) return a.serial < b.serial end) end
+        for _, t in ipairs(units) do
+            local id = cfg.unitOf and cfg.unitOf(t) or t.id
+            have[id] = have[id] or {}
+            table.insert(have[id], t)
+        end
+        local function copy(id, k) return have[id] and have[id][k] end
+        local function canPlaceNow(id, k)
+            return k <= placeLimit(id) and os.clock() - (Auto.noSpot[id] or -10) > 5
+        end
+
+        -- Units still to place, first one first. In your own placement order the
+        -- 2nd row of a unit is its 2nd copy, whatever number that row shows.
+        local left, rowsOf = {}, {}
+        if doPlace then
+            for _, slot in ipairs(ownOrder and rowOrder("Order", order) or order) do
+                local id, k = slotUnit[slot].id, slotUnit[slot].k
+                rowsOf[id] = (rowsOf[id] or 0) + 1
+                if ownOrder then k = rowsOf[id] end
+                if not copy(id, k) and canPlaceNow(id, k) then table.insert(left, id) end
+            end
+        end
+        if anyUnit or allFirst then
+            for _, id in ipairs(left) do
+                if autoPlace(id) or not anyUnit then return end
+            end
+            if allFirst and left[1] then return end -- can't afford any of them yet
+        end
+        for _, slot in ipairs(order) do
+            local s = slotUnit[slot]
+            local t = copy(s.id, s.k)
+            if t then
+                if doUp and upgradeUnit(t) ~= nil then return end -- done, or saving for it
+            elseif left[1] and not anyUnit and canPlaceNow(s.id, s.k) then
+                return autoPlace(left[1])
+            end
+        end
+    end
+
+    -- Menu ------------------------------------------------------------
+    local function title(s) return cfg.title and cfg.title .. s:lower() or s end
+    local function box(side, name, icon)
+        local add = (side == "right" or cfg.title) and cfg.tab.AddRightGroupbox or cfg.tab.AddLeftGroupbox
+        return add(cfg.tab, title(name), icon)
+    end
+    -- the second auto play starts out the way the Auto Play tab is set
+    local from = memory and savedState() or { t = {}, o = {} }
+    local function like(name, default)
+        local v = from[type(default) == "boolean" and "t" or "o"][name]
+        if type(v) == type(default) then return v end
+        return default
+    end
+
+    local P = box("left", "Placement", "map-pinned")
+    P:AddLabel(cfg.about, true)
+    P:AddToggle(pre .. "AutoPlace", { Text = "Auto place", Default = like("AutoPlace", false) })
+    P:AddToggle(pre .. "PlaceAny", { Text = "Place any available", Default = cfg.placeAny or like("PlaceAny", false),
         Tooltip = "On: places whatever you can afford right now. Off: saves up for the first unit in line" })
-    P:AddToggle("PlaceOrder", { Text = "Placement order", Default = false,
+    P:AddToggle(pre .. "PlaceOrder", { Text = "Placement order", Default = like("PlaceOrder", false),
         Tooltip = "On: pick the order units are placed in. Off: same order as the upgrade priority" })
-    P:AddSlider("PlaceAlong", { Text = "Where on the track", Default = 30, Min = 0, Max = 100, Rounding = 0, Suffix = "%",
+    P:AddSlider(pre .. "PlaceAlong", { Text = "Where on the track", Default = like("PlaceAlong", 30), Min = 0, Max = 100, Rounding = 0, Suffix = "%",
         Tooltip = "0% = where enemies come in, 100% = your gate. Follows every turn, so it works on any map." })
-    P:AddSlider("PlaceCoverage", { Text = "Area size", Default = 30, Min = 0, Max = 100, Rounding = 0, Suffix = "%" })
-    P:AddSlider("PlaceSide", { Text = "Min distance from the track", Default = 20, Min = 20, Max = 80, Rounding = 0 })
-    P:AddToggle("PlaceArea", { Text = "Show the area on the map", Default = false })
-    labels.track = P:AddLabel("", true)
-    for _, id in ipairs({ "PlaceAlong", "PlaceCoverage" }) do Options[id]:OnChanged(function() drawArea() end) end
-    Toggles.PlaceArea:OnChanged(function() drawArea() end)
+    P:AddSlider(pre .. "PlaceCoverage", { Text = "Area size", Default = like("PlaceCoverage", 30), Min = 0, Max = 100, Rounding = 0, Suffix = "%" })
+    P:AddSlider(pre .. "PlaceSide", { Text = "Min distance from the track", Default = like("PlaceSide", 20), Min = 20, Max = 80, Rounding = 0 })
+    P:AddToggle(pre .. "PlaceArea", { Text = "Show the area on the map", Default = like("PlaceArea", false) })
+    labels[pre .. "track"] = P:AddLabel("", true)
+    for _, name in ipairs({ "PlaceAlong", "PlaceCoverage" }) do Options[pre .. name]:OnChanged(function() drawArea() end) end
+    Toggles[pre .. "PlaceArea"]:OnChanged(function() drawArea() end)
     P:AddDivider()
     P:AddLabel("How many of each unit to place:", true)
 
-    local limits = {}
+    local limits, setting = {}, false
     local function refreshLimits()
         local equipped, saved = {}, nil
-        for _, id in ipairs(loadout()) do
-            equipped[id] = true
-            if not limits[id] then
+        for _, u in ipairs(cfg.team()) do
+            local key, most = u.key, cfg.most(u)
+            equipped[key] = true
+            if not limits[key] then
                 saved = saved or savedState().o
-                local most = CS.Towers[id].stats.maxPlaced or 10
-                limits[id] = P:AddSlider(limitId(id), { Text = unitName(id), Min = 0, Max = most, Rounding = 0,
-                    Default = math.clamp(tonumber(saved[limitId(id)]) or most, 0, most),
-                    Callback = function() if Auto.refreshLists then Auto.refreshLists() end end })
+                local want = memory and memory.count[key] or not memory and tonumber(saved["Limit_" .. key]) or most
+                limits[key] = P:AddSlider(pre .. "Limit_" .. key, { Text = unitName(u.id), Min = 0, Max = most, Rounding = 0,
+                    Default = math.clamp(want, 0, most),
+                    Callback = function(v)
+                        if setting then return end
+                        -- all the way up = as many as whatever unit is there allows
+                        if memory then memory.count[key] = v < limits[key].Max and v or nil end
+                        if Auto.refreshLists then Auto.refreshLists() end
+                    end })
+            end
+            if memory then
+                local slider = limits[key]
+                setting = true
+                slider:SetText(unitName(u.id))
+                if slider.Max ~= most then slider:SetMax(most) end
+                slider:SetValue(math.min(memory.count[key] or most, most))
+                setting = false
             end
         end
-        for id, slider in pairs(limits) do slider:SetVisible(equipped[id] == true) end
+        for key, slider in pairs(limits) do slider:SetVisible(equipped[key] == true) end
     end
 
     -- only there while "Placement order" is on
-    local R = Tabs.Auto:AddRightGroupbox("Placement order", "list-ordered")
+    local R = box("right", "Placement order", "list-ordered")
     R:AddLabel("1 = placed first. Upgrades still follow the upgrade priority.", true)
     R:SetVisible(false)
 
-    local U = Tabs.Auto:AddRightGroupbox("Upgrade priority", "list-ordered")
-    U:AddToggle("AutoUpgrade", { Text = "Auto upgrade", Default = false })
-    U:AddToggle("PlaceAllFirst", { Text = "Place all before upgrading", Default = true,
+    local U = box("right", "Upgrade priority", "list-ordered")
+    U:AddToggle(pre .. "AutoUpgrade", { Text = "Auto upgrade", Default = like("AutoUpgrade", false) })
+    U:AddToggle(pre .. "PlaceAllFirst", { Text = "Place all before upgrading", Default = like("PlaceAllFirst", true),
         Tooltip = "Off: each slot in the list is placed and maxed before the next one starts" })
     U:AddLabel("1 = first. Mix farms and damage however you like.", true)
+
+    -- a slot the memory doesn't know yet goes right behind the one before it
+    local function remember(list, slots)
+        local kept = memory[list]
+        for i, s in ipairs(slots) do
+            if not table.find(kept, s) then
+                table.insert(kept, i == 1 and 1 or table.find(kept, slots[i - 1]) + 1, s)
+            end
+        end
+    end
 
     -- A list of rows, one per slot. Picking a slot that's in another row swaps
     -- the two. The function it returns matches the rows to getSlots(), keeping
     -- the order you picked.
-    local function slotRows(box, prefix, getSlots)
-        local rows, made, filling = {}, 0, false
+    local function slotRows(group, list, getSlots)
+        local prefix, rows, made, filling = pre .. list, {}, 0, false
         local function swapRows(i, slot)
             local old = rows[i]
             rows[i] = slot
             if filling or not slot then return end
+            if memory and old then
+                local kept = memory[list]
+                local a, b = table.find(kept, old), table.find(kept, slot)
+                if a and b then kept[a], kept[b] = slot, old end
+            end
             for j = 1, made do
-                if j ~= i and rows[j] == slot then return Options[prefix .. j]:SetValue(old) end
+                if j ~= i and rows[j] == slot then
+                    filling = true
+                    Options[prefix .. j]:SetValue(old)
+                    filling = false
+                    return
+                end
             end
         end
         return function()
             local slots, used, saved = getSlots(), {}, nil
+            if memory then remember(list, slots) end
+            local inOrder = memory and rowOrder(list, slots)
             filling = true
             for i = made + 1, math.min(#slots, MAX_ROWS) do
-                box:AddDropdown(prefix .. i, { Text = "#" .. i, Values = {}, AllowNull = true,
+                group:AddDropdown(prefix .. i, { Text = "#" .. i, Values = {}, AllowNull = not memory,
+                    FormatDisplayValue = memory and slotLabel, FormatListValue = memory and slotLabel,
                     Callback = function(v) swapRows(i, v) end })
                 made = i
             end
@@ -1138,13 +1232,15 @@ do
                 local before = op.Value
                 op:SetValues(slots)
                 if i <= #slots then
-                    saved = saved or savedState().o
-                    local pick
-                    for _, want in ipairs({ before or false, saved[prefix .. i] or false }) do
-                        if want and not pick and table.find(slots, want) and not used[want] then pick = want end
-                    end
-                    for _, s in ipairs(slots) do
-                        if not pick and not used[s] then pick = s end
+                    local pick = inOrder and inOrder[i]
+                    if not pick then
+                        saved = saved or savedState().o
+                        for _, want in ipairs({ before or false, saved[prefix .. i] or false }) do
+                            if want and not pick and table.find(slots, want) and not used[want] then pick = want end
+                        end
+                        for _, s in ipairs(slots) do
+                            if not pick and not used[s] then pick = s end
+                        end
                     end
                     if op.Value ~= pick then op:SetValue(pick) end
                     used[pick] = true
@@ -1161,51 +1257,70 @@ do
 
     function Auto.refreshLists()
         refreshUpgrades()
-        if T("PlaceOrder") then refreshPlacing() end
+        if on("PlaceOrder") then refreshPlacing() end
     end
-    Toggles.PlaceOrder:OnChanged(function(on)
-        R:SetVisible(on) -- first: a hidden box doesn't grow with its rows
-        if on then refreshPlacing() end
-    end)
+    local function showPlacing(shown)
+        R:SetVisible(shown) -- first: a hidden box doesn't grow with its rows
+        if shown then refreshPlacing() end
+    end
+    Toggles[pre .. "PlaceOrder"]:OnChanged(showPlacing)
 
     function Auto.refresh()
         refreshLimits()
         Auto.refreshLists()
     end
+    if on("PlaceOrder") then R:SetVisible(true) end
     Auto.refresh()
 
-    local S = Tabs.Auto:AddRightGroupbox("Sell", "badge-dollar-sign")
-    S:AddToggle("AutoSell", { Text = "Sell all at wave", Default = false,
+    local S = box("right", "Sell", "badge-dollar-sign")
+    S:AddToggle(pre .. "AutoSell", { Text = "Sell all at wave", Default = like("AutoSell", false),
         Tooltip = "Auto place and upgrade stop after that, until the next run" })
-    S:AddSlider("SellWave", { Text = "Sell wave", Default = 20, Min = 1, Max = 100, Rounding = 0 })
+    S:AddSlider(pre .. "SellWave", { Text = "Sell wave", Default = like("SellWave", 20), Min = 1, Max = 100, Rounding = 0 })
     S:AddButton({ Text = "Sell all", DoubleClick = true, Func = function()
         if inRun() then sellAll() else notify("Only works in a run") end
     end })
+
+    loop(0.1, Auto.step)
+
+    loop(0.5, function()
+        -- a different team needs its own sliders and slots
+        local key = {}
+        for i, u in ipairs(cfg.team()) do key[i] = ("%s:%s:%s"):format(u.key, u.id, tostring(cfg.most(u))) end
+        key = table.concat(key, ",")
+        if key ~= Auto.team then
+            Auto.team = key
+            Auto.refresh()
+        end
+        if playing() then
+            local pct = val("PlaceAlong") or 30
+            setLabel(pre .. "track", ("%s: %d%% is %d of %d along the track"):format(tostring(G.runMap or "This map"), pct,
+                (CS.pathLen or 0) * pct / 100, CS.pathLen or 0))
+        else
+            setLabel(pre .. "track", inRun() and cfg.elsewhere or "The area shows up once you're in a run")
+        end
+        if Auto.area and (not playing() or Auto.drawnFor ~= Run.id) then Auto.clearArea() end
+        if on("PlaceArea") and playing() and not Auto.area then drawArea() end
+        if on("AutoSell") and playing() and not isPvp() and not Mac.playing and wave() >= (val("SellWave") or 20) and Auto.sold ~= Run.id then
+            Auto.sold = Run.id
+            sellAll()
+        end
+    end)
+    return Auto
 end
 
-loop(0.1, autoStep)
-
-loop(0.5, function()
-    -- a different loadout needs its own sliders and slots
-    local key = table.concat(loadout(), ",")
-    if key ~= Auto.loadout then
-        Auto.loadout = key
-        Auto.refresh()
-    end
-    if inRun() then
-        local pct = O("PlaceAlong") or 30
-        setLabel("track", ("%s: %d%% is %d of %d along the track"):format(tostring(G.runMap or "This map"), pct,
-            (CS.pathLen or 0) * pct / 100, CS.pathLen or 0))
-    else
-        setLabel("track", "The area shows up once you're in a run")
-    end
-    if Hub.Area and (not inRun() or Auto.drawnFor ~= Run.id) then clearArea() end
-    if T("PlaceArea") and inRun() and not Hub.Area then drawArea() end
-    if T("AutoSell") and inRun() and not isPvp() and not Mac.playing and wave() >= (O("SellWave") or 20) and Auto.sold ~= Run.id then
-        Auto.sold = Run.id
-        sellAll()
-    end
-end)
+local normalPlay = newAutoPlay({
+    tab = Tabs.Auto,
+    pre = "",
+    about = "For every run except Deal or No Deal. That mode has its own auto play, on its own tab.",
+    elsewhere = "Waiting: this run uses the auto play on the Deal or No Deal tab",
+    mine = function() return not isDond() end,
+    team = function()
+        local list = {}
+        for i, id in ipairs(loadout()) do list[i] = { key = id, id = id } end
+        return list
+    end,
+    most = function(u) return CS.Towers[u.id].stats.maxPlaced or 10 end,
+})
 
 ------------------------------------------------------------------------
 -- CUSTOM TRAITS tab
@@ -1235,34 +1350,39 @@ end
 genv.APDRealTraits = realTraits
 
 local Traits = { active = {}, slots = {}, edited = {}, boxes = {}, shown = {} }
+local Dond = {} -- the Deal or No Deal tab, further down
 
 local function customTraits(id)
+    if isDond() then return Dond.traitsFor(id) or realTraits(id) end
     local list = Traits.active[id]
-    -- where the game ignores or hands out traits itself, leave that alone
-    if list and not isPvp() and not (CS.conveyorRun and CS.conveyorRun()) and not (CS.dondRun and CS.dondRun()) then
-        return table.clone(list)
-    end
+    -- PvP and the conveyor ignore traits: leave that alone
+    if list and not isPvp() and not (CS.conveyorRun and CS.conveyorRun()) then return table.clone(list) end
     return realTraits(id)
 end
 
--- the traits you really have on the copy you equipped
-local function savedTraits(id)
+-- only swapped while something needs it
+local function syncTraits()
+    local needed = next(Traits.active) or T("DondTraits") or T("DondOwn")
+    CS.traitsFor = needed and customTraits or realTraits
+end
+
+local function savedTraits(id) -- the ones on the copy you equipped
     local ok, uid = pcall(CS.battleUid, id)
     local entry = ok and uid and CS.Data.traited and CS.Data.traited[uid]
     return entry and entry.traits or {}
 end
 
 local function currentTraits(id)
-    if CS.traitsFor == customTraits then return Traits.active[id] or savedTraits(id) end
+    if CS.traitsFor == customTraits or isDond() then return Traits.active[id] or savedTraits(id) end
     local ok, list = pcall(CS.traitsFor, id)
     return ok and list or savedTraits(id)
 end
 
 local function sameList(a, b) return table.concat(a, ",") == table.concat(b, ",") end
 
-local function picked(id) -- the slots with a trait in them
+local function filled(slots) -- the slots with a trait in them
     local list = {}
-    for _, t in ipairs(Traits.slots[id] or {}) do if t then table.insert(list, t) end end
+    for _, t in ipairs(slots or {}) do if t then table.insert(list, t) end end
     return list
 end
 
@@ -1297,24 +1417,42 @@ local function effects(id, list) -- what they add up to, by the game's own maths
     return table.concat(out, ", ")
 end
 
-local function refreshBox(id)
-    local box, slots = Traits.boxes[id], Traits.slots[id]
-    for k = 1, math.max(#slots, #box.drops) do
-        if not box.drops[k] then
-            box.drops[k] = box.group:AddDropdown("Slot_" .. id .. "_" .. k, { Text = "Slot " .. k, Values = TRAIT_NAMES, AllowNull = true,
-                Callback = function(v)
-                    local mine, new = Traits.slots[id], v and traitId[v] or false
-                    if k > #mine or mine[k] == new then return end
-                    mine[k], Traits.edited[id] = new, true
-                    refreshBox(id)
-                end })
+-- The buttons and dropdowns that edit one unit's traits, inside a box.
+-- slotsOf() is the list they change: a trait id per slot, false while a slot is
+-- empty. The function it returns shows that list.
+local function traitRows(group, prefix, word, row, slotsOf, changed)
+    local drops = {}
+    group:AddButton({ Text = "Add " .. word, Func = function()
+        if #slotsOf() >= MAX_SLOTS then return notify(("%d slots is the most"):format(MAX_SLOTS)) end
+        table.insert(slotsOf(), false)
+        changed()
+    end }):AddButton({ Text = "Remove " .. word, Func = function()
+        table.remove(slotsOf())
+        changed()
+    end })
+    return function()
+        local slots = slotsOf()
+        for k = 1, math.max(#slots, #drops) do
+            if not drops[k] then
+                drops[k] = group:AddDropdown(prefix .. k, { Text = row .. " " .. k, Values = TRAIT_NAMES, AllowNull = true,
+                    Callback = function(v)
+                        local mine, new = slotsOf(), v and traitId[v] or false
+                        if k > #mine or mine[k] == new then return end
+                        mine[k] = new
+                        changed()
+                    end })
+            end
+            local want = slots[k] and traitName[slots[k]] or nil
+            if drops[k].Value ~= want then drops[k]:SetValue(want) end
+            drops[k]:SetVisible(k <= #slots)
         end
-        local want = slots[k] and traitName[slots[k]] or nil
-        if box.drops[k].Value ~= want then box.drops[k]:SetValue(want) end
-        box.drops[k]:SetVisible(k <= #slots)
     end
+end
 
-    local now, real, mine = currentTraits(id), savedTraits(id), picked(id)
+local function refreshBox(id)
+    local box = Traits.boxes[id]
+    box.showSlots()
+    local now, real, mine = currentTraits(id), savedTraits(id), filled(Traits.slots[id])
     box.now:SetText("Now: " .. listNames(now) .. (sameList(now, real) and "" or " (custom)\nReal: " .. listNames(real)))
     local after = #mine > 0 and mine or real
     local fx = effects(id, after)
@@ -1333,19 +1471,13 @@ end
 local function makeBox(id)
     Traits.made = (Traits.made or 0) + 1
     local add = Traits.made % 2 == 1 and Tabs.Traits.AddRightGroupbox or Tabs.Traits.AddLeftGroupbox
-    local box = { group = add(Tabs.Traits, unitName(id)), drops = {} }
+    local box = { group = add(Tabs.Traits, unitName(id)) }
     box.now = box.group:AddLabel("", true)
     box.total = box.group:AddLabel("", true)
-    box.group:AddButton({ Text = "Add slot", Func = function()
-        if #Traits.slots[id] >= MAX_SLOTS then return notify(("%d slots is the most"):format(MAX_SLOTS)) end
-        table.insert(Traits.slots[id], false)
+    box.showSlots = traitRows(box.group, "Slot_" .. id .. "_", "slot", "Slot", function() return Traits.slots[id] end, function()
         Traits.edited[id] = true
         refreshBox(id)
-    end }):AddButton({ Text = "Remove slot", Func = function()
-        table.remove(Traits.slots[id])
-        Traits.edited[id] = true
-        refreshBox(id)
-    end })
+    end)
     Traits.boxes[id] = box
 end
 
@@ -1365,11 +1497,11 @@ end
 
 local function applyTraits()
     for _, id in ipairs(Traits.shown) do
-        local list = picked(id)
+        local list = filled(Traits.slots[id])
         Traits.active[id] = #list > 0 and not sameList(list, savedTraits(id)) and list or nil
         if Traits.active[id] then Traits.edited[id] = true end -- remembered for next time
     end
-    CS.traitsFor = next(Traits.active) and customTraits or realTraits
+    syncTraits()
     for _, id in ipairs(Traits.shown) do refreshBox(id) end
     traitStatus()
     notify(next(Traits.active) and "Applied. Units get them when they're placed, so re-place any that are already down."
@@ -1385,12 +1517,757 @@ do
     C:AddButton({ Text = "Apply custom traits", Func = applyTraits })
     C:AddButton({ Text = "Back to real traits", Func = function()
         table.clear(Traits.active)
-        CS.traitsFor = realTraits
+        syncTraits()
         for _, id in ipairs(Traits.shown) do refreshBox(id) end
         traitStatus()
     end })
     labels.traits = C:AddLabel("Custom traits are off", true)
-    C:AddLabel("Traits count from when a unit is placed. PvP ignores them.", true)
+    C:AddLabel("Traits count from when a unit is placed. PvP ignores them. For Deal or No Deal, use the traits on that tab.", true)
+end
+
+------------------------------------------------------------------------
+-- DEAL OR NO DEAL tab
+------------------------------------------------------------------------
+-- That mode is a tower: every floor is a short run with units it hands out,
+-- and between floors its own screens ask things (deals, popups, the shop). The
+-- hub answers those by pressing their buttons, so the game does the rest.
+local Rules = CS.Config.Dond
+local TEAM = Rules and Rules.maxRoster or 6
+
+Dond.traits = {}                                    -- slot 1-6 = its traits, like Traits.slots
+Dond.own = {}                                       -- your own team: { id, traits } each
+Dond.memory = { count = {}, Prio = {}, Order = {} } -- of its auto play
+Dond.won, Dond.highest, Dond.lost, Dond.restarts = 0, 0, 0, 0 -- since the hub started: floors, runs, new runs after your floor
+Dond.missed = 0 -- floors in a row that didn't count
+Dond.pressAt, Dond.topAt, Dond.typedAt = 0, 0, 0
+
+-- what the hub remembered of this tab, next to its switches and sliders
+do
+    local function list(v) return type(v) == "table" and v or {} end
+    local function traits(v)
+        local slots = {}
+        for k, t in ipairs(list(v)) do slots[k] = traitName[t] and t or false end
+        return slots
+    end
+    local d = list(savedState().dond)
+    for slot = 1, TEAM do Dond.traits[slot] = traits(list(d.traits)[slot]) end
+    for i, u in ipairs(list(d.own)) do
+        if i <= TEAM and type(u) == "table" then
+            Dond.own[i] = { id = type(u.id) == "string" and CS.Towers[u.id] and u.id or false, traits = traits(u.traits) }
+        end
+    end
+    for name, to in pairs(Dond.memory) do
+        for k, v in pairs(list(list(d.memory)[name])) do
+            if type(v) == (name == "count" and "number" or "string") then to[k] = v end
+        end
+    end
+    local at = list(d.at)
+    if type(at.key) == "string" and type(at.ids) == "table" and type(at.slots) == "table" and #at.ids == #at.slots then Dond.at = at end
+end
+function Dond.save()
+    return { traits = Dond.traits, own = Dond.own, memory = Dond.memory, at = Dond.at }
+end
+
+-- The run as the game has it right now: floor = the next one to play, roster =
+-- its units, yen = your chips, deal = an offer that waits. Nil without a run,
+-- or while the tower hasn't been opened yet.
+local function liveRun()
+    local ok, find = pcall(debug.getupvalue, CS.dondTraitsFor, 1)
+    local run
+    if ok and type(find) == "function" then
+        ok, run = pcall(debug.getupvalue, find, 1)
+    else -- not every executor can look there: your saved data has a copy
+        run = CS.Data.dond
+    end
+    return type(run) == "table" and type(run.roster) == "table" and run or nil
+end
+
+-- every tower has its own maps, so those tell two runs apart
+local function runKey(run)
+    return table.concat(run.floors or {}, ",", 1, math.min(#(run.floors or {}), Rules.floors or 15))
+end
+
+-- A maxed unit can turn into another one for the rest of the floor. This gives
+-- the unit it was before.
+local function beforePromotion(id)
+    local ok, was = pcall(function() return debug.getupvalue(CS.dondTraitsFor, 2)[id] end)
+    return ok and was or id
+end
+
+-- Which slot each unit of the run belongs to: unit 1 starts in slot 1 and so
+-- on. A unit that takes another's place takes over its slot. When two are fused
+-- into one, the new one gets the slot of the first (or of the second, if only
+-- that one has custom traits) and all the others keep theirs.
+local function matchSlots(old, ids, offer)
+    local function rarity(id) return CS.Towers[id] and (CS.Config.RarityRank or {})[CS.Towers[id].stats.rarity] or 0 end
+    local inPlace = #ids == #old.ids -- no fuse: everyone's where they were, maybe upgraded
+    for j, id in ipairs(ids) do
+        local was = old.ids[j]
+        if was and id ~= was and rarity(id) <= rarity(was) then inPlace = false end
+    end
+    if inPlace then return old.slots end
+
+    local slots, free = {}, {}
+    for j, slot in ipairs(old.slots) do free[slot] = old.ids[j] end
+    local function take(j, slot) slots[j], free[slot] = slot, nil end
+    for j, id in ipairs(ids) do
+        for slot = 1, TEAM do
+            if free[slot] == id then take(j, slot) break end
+        end
+    end
+    for j, id in ipairs(ids) do
+        if not slots[j] then
+            local pick
+            if offer and offer.to == id then
+                for _, was in ipairs({ offer.unit or false, offer.unit2 or false }) do
+                    for slot = 1, TEAM do
+                        if free[slot] == was and (not pick or #filled(Dond.traits[pick]) == 0 and #filled(Dond.traits[slot]) > 0) then
+                            pick = slot
+                        end
+                    end
+                end
+            end
+            if not pick and old.slots[j] and free[old.slots[j]] then pick = old.slots[j] end
+            for slot = 1, TEAM do
+                if not pick and free[slot] then pick = slot end
+            end
+            local used = {}
+            for _, slot in pairs(slots) do used[slot] = true end
+            for slot = 1, TEAM do
+                if not pick and not used[slot] then pick = slot end
+            end
+            take(j, pick or j)
+        end
+    end
+    return slots
+end
+
+-- the run's units: { id, slot, traits = the ones it got from deals } each
+local function roster()
+    local run = liveRun() or CS.Data.dond
+    if type(run) ~= "table" or type(run.roster) ~= "table" then
+        local list = {}
+        for slot, id in ipairs(Rules.start or {}) do list[slot] = { id = id, slot = slot, traits = {} } end
+        return list
+    end
+    local ids, key, at = {}, runKey(run), Dond.at
+    for j, u in ipairs(run.roster) do ids[j] = u.id end
+    if not at or at.key ~= key then
+        local slots = {}
+        for j in ipairs(ids) do slots[j] = j end
+        Dond.at = { key = key, ids = ids, slots = slots }
+    elseif not sameList(ids, at.ids) then
+        Dond.at = { key = key, ids = ids, slots = matchSlots(at, ids, Dond.offer) }
+    end
+    local list = {}
+    for j, u in ipairs(run.roster) do list[j] = { id = u.id, slot = Dond.at.slots[j], traits = u.t or {} } end
+    return list
+end
+
+local function owned(id) return id and CS.Towers[id] ~= nil and (tonumber((CS.Data.owned or {})[id]) or 0) > 0 end
+
+-- What plays on the floors: { key, id, slots = its custom traits, real = the
+-- traits it has without them } each. On a floor that's what it started with.
+function Dond.team()
+    local list, playing = {}, G.state == "playing" and isDond()
+    local own = T("DondOwn")
+    if playing then
+        if Dond.brought == nil then -- the hub was started on this floor
+            local ids = {}
+            for _, u in ipairs(roster()) do ids[u.id] = true end
+            Dond.brought = false
+            for _, id in ipairs(G.loadout or {}) do if not ids[id] then Dond.brought = true end end
+        end
+        own = Dond.brought
+    end
+    local function add(u)
+        if not playing or table.find(G.loadout or {}, u.id) then table.insert(list, u) end
+    end
+    if own then
+        for i, u in ipairs(Dond.own) do
+            if owned(u.id) then add({ key = "C" .. i, id = u.id, slots = u.traits, real = {} }) end
+        end
+        if #list > 0 or playing then return list end
+    end
+    for _, u in ipairs(roster()) do
+        add({ key = "S" .. u.slot, id = u.id, slots = T("DondTraits") and Dond.traits[u.slot] or {}, real = u.traits })
+    end
+    return list
+end
+
+-- the custom traits of a unit on a floor, or nil to leave it to the game
+function Dond.traitsFor(id)
+    id = beforePromotion(id)
+    for _, u in ipairs(Dond.team()) do
+        if u.id == id then
+            local list = filled(u.slots)
+            return #list > 0 and list or nil
+        end
+    end
+end
+
+local function mostCopies(u) -- some traits lower it
+    local stats, list = CS.Towers[u.id].stats, filled(u.slots)
+    if #list == 0 then list = u.real end
+    local ok, n = pcall(function() return CS.Config.placementCap(stats, #list > 0 and CS.Traits.combine(list, stats) or nil) end)
+    return ok and n or stats.maxPlaced or 5
+end
+
+-- A placed unit counts as the one you placed, also after a promotion. The game
+-- gives the new one the same serial number.
+local placedAs = { run = 0 }
+local function placedUnit(t)
+    if placedAs.run ~= Run.id then placedAs = { run = Run.id } end
+    if not placedAs[t.serial] then
+        placedAs[t.serial] = table.find(G.loadout or {}, t.id) and t.id or beforePromotion(t.id)
+    end
+    return placedAs[t.serial]
+end
+
+-- Custom units: the tower starts a floor with startGame(its units). This hands
+-- it yours instead.
+local realStart
+local function startWithMine(units, tutorial)
+    if alive() and T("DondOwn") and isDond() and not tutorial then
+        local mine = {}
+        for _, u in ipairs(Dond.own) do
+            if owned(u.id) then table.insert(mine, u.id) end
+        end
+        Dond.brought = #mine > 0
+        if #mine > 0 then units = mine end
+    end
+    return realStart(units, tutorial)
+end
+function Dond.sync(off)
+    if not off and T("DondOwn") then
+        if not realStart then realStart, CS.startGame = CS.startGame, startWithMine end
+    elseif realStart and CS.startGame == startWithMine then
+        CS.startGame, realStart = realStart, nil
+    end
+end
+
+-- Pressing buttons ----------------------------------------------------
+-- Screen (the tower), Talk, Upgrade, Over, Top, Deal, Shop, Confirm or Promo,
+-- while it's showing
+local function screen(name)
+    local g = CS.overlayLayer and CS.overlayLayer:FindFirstChild("Dond" .. name)
+    return g and g.Visible and g or nil
+end
+
+local function buttonOn(gui, text) -- text is a pattern
+    for _, b in ipairs(gui and gui:GetDescendants() or {}) do
+        local label = b:IsA("TextButton") and b.Visible and b:FindFirstChildOfClass("TextLabel")
+        if label and label.Text:find(text) then return b end
+    end
+end
+
+-- clicks a button and gives the game `wait` seconds before the next one
+local function click(b, wait)
+    Dond.pressAt = os.clock() + wait
+    asGame(function()
+        if firesignal then return firesignal(b.Activated) end
+        for _, c in ipairs(getconnections(b.Activated)) do c:Fire() end -- executors without firesignal
+    end)
+end
+
+local function press(gui, text, wait)
+    local b = buttonOn(gui, text)
+    if b then click(b, wait) end
+    return b ~= nil
+end
+
+local function say(s) setLabel("dondStatus", "Status: " .. s) end
+local function endDelay() return O("DondEndDelay") or 3 end
+
+-- "New run after beating floor": nil = never. A number counts once it's been
+-- left alone for 3 s, so typing 15 isn't taken for a 1.
+local function lastFloor(now)
+    local n = math.floor(tonumber(O("DondLastFloor")) or 0)
+    if n ~= Dond.typed then Dond.typed, Dond.typedAt = n, now end
+    return n > 0 and now - Dond.typedAt >= 3 and n or nil
+end
+
+local RESULTS = { ["LUCKY!"] = true, ["JACKPOT!!"] = true, ["CURSED!"] = true, ["UNLUCKY..."] = true }
+local function dealResult(gui) -- what the card says after No Deal
+    for _, l in ipairs(gui:GetDescendants()) do
+        if l:IsA("TextLabel") and RESULTS[l.Text] and l.Parent.Visible then
+            for _, other in ipairs(l.Parent:GetChildren()) do
+                if other ~= l and other:IsA("TextLabel") then return l.Text .. " " .. other.Text end
+            end
+            return l.Text
+        end
+    end
+end
+
+local function dealText(deal)
+    if deal.kind == "trait" then
+        return ("%s for %s"):format(traitName[deal.trait] or tostring(deal.trait), unitName(deal.unit))
+    elseif deal.kind == "fuse" then
+        return ("%s + %s into %s"):format(unitName(deal.unit), unitName(deal.unit2), unitName(deal.to))
+    end
+    return ("%s into %s"):format(unitName(deal.unit), unitName(deal.to))
+end
+
+local function dealStep(gui, run, now)
+    if buttonOn(gui, "^OK$") then -- answered: the result is on the card
+        Dond.okAt = Dond.okAt or now + 1.5
+        if Dond.asked then
+            setLabel("dondDeal", ("Last deal: %s. %s"):format(Dond.asked, Dond.took and "Deal!" or "No Deal: " .. (dealResult(gui) or "?")))
+            Dond.asked = nil
+        end
+        if now >= Dond.okAt and (Dond.took ~= nil or T("DondNext")) then
+            Dond.okAt = now + 3
+            press(gui, "^OK$", 0.8)
+        end
+        return say("deal answered")
+    end
+    local deal = run and run.deal
+    if not deal then return end
+    local trait = deal.kind == "trait"
+    if not T(trait and "DondNoTraits" or "DondUpgrades") then
+        Dond.asked, Dond.took = nil, nil
+        return say("waiting for you to answer the deal")
+    end
+    local text = dealText(deal)
+    if now - Dond.topAt < 1 or Dond.asked == text and now - Dond.askedAt < 4 then return end
+    -- too few chips (or the game keeps refusing): only No Deal gets you on
+    Dond.tries = Dond.asked == text and Dond.tries + 1 or 1
+    local yes = not trait and (deal.cost or 0) <= (run.yen or 0) and Dond.tries <= 3
+    Dond.asked, Dond.askedAt, Dond.took = text, now, yes
+    press(gui, yes and "^DEAL$" or "^NO DEAL$", 0.5)
+    say(yes and "taking the upgrade" or trait and "declining the trait" or "not enough chips, so No Deal")
+end
+
+-- Starts over at floor 1, whatever the tower is asking right now. This is the
+-- NEW RUN button of the game's "START A NEW RUN?" question.
+local function newRun(run)
+    local L = Dond.leaving
+    if not L or L.key ~= runKey(run) then
+        L = { key = runKey(run), tries = 0 }
+        Dond.leaving = L
+    end
+    L.tries += 1
+    if L.tries > 3 then
+        Dond.leaving = nil
+        Toggles.DondAgain:SetValue(false)
+        return notify("The game doesn't start a new run, so Auto new run is off now", 8)
+    end
+    for _, name in ipairs({ "Top", "Deal", "Shop" }) do
+        local g = screen(name)
+        if g then g.Visible = false end
+    end
+    press(CS.overlayLayer:FindFirstChild("DondConfirm"), "^NEW RUN$", 4)
+    say("starting a new run")
+end
+
+local function strength(id) -- rarest first, then how hard it hits at its first and last level
+    local stats = CS.Towers[id].stats
+    local function perSecond(s) return (s.damage or 0) / math.max(s.cooldown or stats.cooldown or 1, 0.1) end
+    local best = 0
+    for _, s in pairs(stats.upgradeStats or {}) do best = math.max(best, perSecond(s)) end
+    return ((CS.Config.RarityRank or {})[stats.rarity] or 0) * 1e6 + perSecond(stats) + best
+end
+
+-- "PROMOTION!": a unit that hits its max level becomes one of up to three
+-- others, and the floor stands still until one is picked.
+local function pickPromotion(gui)
+    local function middle(o) return o.Position.X.Scale + o.Size.X.Scale / 2 end
+    if not Dond.called then
+        Dond.called = {}
+        for id, t in pairs(CS.Towers) do
+            if t.stats and t.stats.name and not t.stats.minion then Dond.called[t.stats.name:upper()] = id end
+        end
+    end
+    local cards, best, most = {}, nil, nil
+    for _, o in ipairs(gui:GetDescendants()) do
+        local id = o:IsA("TextLabel") and Dond.called[o.Text]
+        if id then table.insert(cards, { x = middle(o), id = id }) end
+    end
+    for _, b in ipairs(gui:GetDescendants()) do
+        local label = b:IsA("TextButton") and b.Visible and b:FindFirstChildOfClass("TextLabel")
+        if label and label.Text == "PICK" then
+            local s = 0
+            for _, card in ipairs(cards) do -- the name above the button
+                if math.abs(card.x - middle(b)) < 0.02 then s = strength(card.id) end
+            end
+            if not best or s > most then best, most = b, s end
+        end
+    end
+    if best then click(best, 2) end
+end
+
+-- After a floor the game asks its server how it went, and until that's in the
+-- tower still shows the old floor. Nil = not in yet.
+local function floorResult(E, run, now)
+    local over = screen("Over")
+    if over then
+        for _, l in ipairs(over:GetDescendants()) do
+            if l:IsA("TextLabel") and l.Text:find("TOP OF THE TOWER") then return "won" end
+        end
+        return "lost"
+    end
+    if run and E.key and runKey(run) ~= E.key then return "lost" end -- it already made a new tower
+    if run and run.floor > E.floor then return "won" end
+    return now - E.at > 10 and "none" or nil
+end
+
+-- One look at the mode, at most one press.
+local function dondStep()
+    local now, run = os.clock(), liveRun()
+    local auto, last = T("DondNext"), lastFloor(now)
+    roster() -- moves the slots along when a deal changed the team
+    if run and run.deal then Dond.offer = run.deal end
+
+    if G.state == "playing" then
+        if not isDond() then return say("not in this mode right now") end
+        Dond.floor = Dond.floor or { floor = G.runAct or 1, key = run and runKey(run) }
+        Dond.ended, Dond.left = nil, nil
+        local gui = screen("Promo")
+        if not gui then
+            Dond.promoAt = nil
+        elseif not T("DondPromote") or not (auto or T("DondAutoUpgrade")) then
+            return say("a unit hit its max level: pick what it becomes")
+        else
+            Dond.promoAt = Dond.promoAt or now
+            if now - Dond.promoAt > 0.6 and now >= Dond.pressAt then pickPromotion(gui) end
+        end
+        return say(("playing floor %d"):format(Dond.floor.floor))
+    end
+    Dond.brought = nil
+    if Dond.floor then
+        Dond.ended, Dond.floor = { at = now, floor = Dond.floor.floor, key = Dond.floor.key }, nil
+    end
+
+    local E, tower = Dond.ended, screen("Screen")
+    if tower and not Dond.watching then -- did you close it, or did the game?
+        Dond.watching = true
+        for name, text in pairs({ Screen = "BACK$", Top = "^BACK$", Over = "^LATER$" }) do
+            local b = buttonOn(CS.overlayLayer:FindFirstChild("Dond" .. name), text)
+            if b then conn(b.Activated, function() Dond.left = true end) end
+        end
+    end
+    if not tower then
+        -- the game closes it when its server doesn't answer after a floor
+        if auto and E and not Dond.left and G.state == "menu" and now - E.at > 5 and now >= Dond.pressAt and (E.opened or 0) < 3 then
+            E.opened, Dond.pressAt = (E.opened or 0) + 1, now + 6
+            asGame(function() CS.openDond(CS.dondShowResult) end)
+        end
+        return say("the tower isn't open")
+    end
+    if E and not E.result then
+        E.result = floorResult(E, run, now)
+        if not E.result then return say("waiting for the floor's result") end
+        if E.result == "none" then
+            Dond.missed += 1
+        else
+            Dond[E.result] += 1
+            if E.result == "won" then Dond.highest = math.max(Dond.highest, E.floor) end
+            Dond.missed = 0
+        end
+    end
+    if Dond.leaving and run and runKey(run) ~= Dond.leaving.key then
+        Dond.leaving, Dond.ended, E = nil, nil, nil
+        Dond.restarts += 1
+    end
+
+    local top
+    for _, name in ipairs({ "Confirm", "Talk", "Upgrade", "Over", "Top", "Deal", "Shop" }) do
+        if screen(name) then top = name break end
+    end
+    if top ~= Dond.top then
+        Dond.top, Dond.topAt = top, now
+        Dond.asked, Dond.took, Dond.okAt = nil, nil, nil
+    end
+    if now < Dond.pressAt then return end
+    local gui, age = top and screen(top), now - Dond.topAt
+
+    if top == "Confirm" then
+        return say("waiting for you")
+    elseif top == "Talk" then
+        if auto and age > 0.6 then press(gui, "%a", 0.6) end
+        return say(auto and "closing the messages" or "waiting for you to read the message")
+    elseif top == "Upgrade" then
+        if auto and age > 1.5 then press(gui, "^OK$", 0.8) end
+        return say(auto and "units upgraded" or "waiting for you")
+    elseif top == "Over" then
+        if not T("DondAgain") then return say("the run is over (Auto new run is off)") end
+        if age > math.max(endDelay(), 1.5) then press(gui, "^NEW RUN$", 3) end
+        return say("the run is over, starting a new one")
+    end
+
+    if T("DondAgain") and last and run and run.floor > last then
+        local justNow = E and E.result == "won" and E.floor == run.floor - 1
+        if not Dond.restartAt then
+            Dond.restartAt = now + (justNow and math.max(endDelay(), 2) or 8)
+            if not justNow then
+                notify(("This run already beat floor %d, so a new run starts in 8 seconds. Turn off Auto new run to keep it."):format(last), 8)
+            end
+        end
+        if now >= Dond.restartAt then return newRun(run) end
+        return say(("floor %d is beaten, new run in %d s"):format(last, math.ceil(Dond.restartAt - now)))
+    end
+    Dond.restartAt = nil
+
+    if top == "Deal" then
+        return dealStep(gui, run, now)
+    elseif top == "Top" then
+        if auto and age > 2 then press(gui, "^INF MODE$", 1) end
+        return say(auto and "going on in infinite mode" or "waiting for you")
+    elseif top == "Shop" then
+        if auto and age > 1 then press(gui, "^LEAVE$", 0.8) end
+        return say(auto and "leaving the shop" or "waiting for you")
+    end
+
+    if not auto then return say("Auto next floor is off") end
+    if Dond.missed >= 3 then
+        Dond.missed = 0
+        Toggles.DondNext:SetValue(false)
+        return notify("The game didn't count this floor 3 times in a row, so Auto next floor is off now. Custom units or traits may be too strong for it.", 12)
+    end
+    local wait = math.max(E and E.at + endDelay() or 0, Dond.topAt + 1, Dond.typedAt + 3) - now
+    if wait > 0 then return say(("next floor in %d s"):format(math.ceil(wait))) end
+    if not press(tower, "^ENTER FLOOR", 2) then press(tower, "^START A RUN", 4) end
+end
+
+-- Menu ----------------------------------------------------------------
+local function curses(run) -- "-10% damage, +5% cooldown"
+    local out = {}
+    for _, c in ipairs({ { "dmg", "damage", -1 }, { "rng", "range", -1 }, { "cd", "cooldown", 1 } }) do
+        local sum, cap = 0, (Rules.curseCap or {})[c[1]]
+        for name, n in pairs(type(run.curses) == "table" and run.curses or {}) do
+            local curse = (Rules.curses or {})[name]
+            sum += (curse and curse[c[1]] or 0) * (n == true and 1 or tonumber(n) or 0)
+        end
+        if cap then sum = c[3] < 0 and math.max(sum, cap) or c[3] > 0 and math.min(sum, cap) or sum end
+        if sum ~= 0 then table.insert(out, ("%+d%% %s"):format(math.round(sum * 100), c[2])) end
+    end
+    return #out > 0 and table.concat(out, ", ") or "none"
+end
+
+-- everything you can pick from, rarest first
+local function inventory()
+    local list, rank = {}, CS.Config.RarityRank or {}
+    for id in pairs(CS.Data.owned or {}) do
+        local stats = CS.Towers[id] and CS.Towers[id].stats
+        if stats and owned(id) and not stats.locked and not stats.minion then table.insert(list, id) end
+    end
+    table.sort(list, function(a, b)
+        local ra, rb = rank[CS.Towers[a].stats.rarity] or 0, rank[CS.Towers[b].stats.rarity] or 0
+        if ra ~= rb then return ra > rb end
+        return unitName(a) < unitName(b)
+    end)
+    return list
+end
+
+local function giveText(id, slots, real) -- what a unit's custom traits do
+    local list = filled(slots)
+    if #list == 0 then return "No custom traits, so it has: " .. listNames(real) end
+    local fx = effects(id, list)
+    return "Custom traits give: " .. (fx ~= "" and fx or "nothing") .. (#real > 0 and "\nInstead of: " .. listNames(real) or "")
+end
+
+local function ownText(u) -- the same for one of your own units
+    local list = filled(u.traits)
+    local fx = effects(u.id, list)
+    return (sameList(list, savedTraits(u.id)) and "Its real traits: " or "Custom traits: ") .. listNames(list) .. (fx ~= "" and "\nThey give: " .. fx or "")
+end
+
+local function buildDond()
+    local tab = Tabs.Dond
+    tab:UpdateWarningBox({ Visible = true, Title = "Custom units and custom traits are risky", Text =
+        "The game's server gets a report of how hard your units hit. If that's more than they should do, it can refuse to count a floor, "
+        .. "and the developers could ban you for it. Use them at your own risk. The rest of this tab only does what you could click yourself." })
+    local was = savedState().t -- the switches it shares with the Match tab start out like those
+
+    local C = tab:AddLeftGroupbox("Run", "building-2")
+    labels.dondStatus = C:AddLabel("Status: -", true)
+    C:AddButton({ Text = "Open the tower", Func = function()
+        if G.state ~= "menu" then return notify("Only works in the menu") end
+        if not CS.openDond then return notify("The game hasn't loaded this mode yet") end
+        asGame(CS.openDond)
+    end })
+    C:AddToggle("DondNext", { Text = "Auto next floor", Default = false,
+        Tooltip = "While the tower is open: enters every floor by itself and closes the messages, the shop and the other popups in between" })
+    C:AddToggle("DondAutoStart", { Text = "Auto start", Default = was.AutoStart == true,
+        Tooltip = "Starts wave 1 right away instead of waiting for the countdown" })
+    C:AddToggle("DondAutoSkip", { Text = "Auto skip wave", Default = was.AutoSkip == true,
+        Tooltip = "Skips the break between waves, and the rest of a wave as soon as the game allows it. Faster, but also harder: turn it off if you lose floors." })
+    C:AddToggle("DondAutoSpeed", { Text = "Auto 3x speed", Default = was.AutoSpeed == true })
+    C:AddSlider("DondEndDelay", { Text = "Delay after a floor ends (s)", Default = 3, Min = 0, Max = 30, Rounding = 0 })
+    C:AddDivider()
+    C:AddToggle("DondAgain", { Text = "Auto new run", Default = false,
+        Tooltip = "Starts over at floor 1 when a run is over, and after the floor you set below" })
+    C:AddInput("DondLastFloor", { Text = "New run after beating floor", Default = "0", Numeric = true, ClearTextOnFocus = false,
+        MaxLength = 4, Placeholder = "0" })
+    C:AddLabel(("Works while Auto new run is on. Beating a floor = winning it, with all its waves cleared. So with %d here, floor %d is won first, and then a new run starts at floor 1. Floor %d isn't played.")
+        :format(Rules.floors, Rules.floors, Rules.floors + 1), true)
+    C:AddLabel(("0 = keep going until you lose or there are no floors left. After floor %d it's infinite mode, and the game's files don't have a last floor.")
+        :format(Rules.floors), true)
+
+    local D = tab:AddLeftGroupbox("Deals", "handshake")
+    D:AddToggle("DondUpgrades", { Text = "Take unit upgrade deals", Default = false,
+        Tooltip = "Presses DEAL when a unit gets upgraded or two are fused into one. With too few chips, the only way on is NO DEAL." })
+    D:AddToggle("DondNoTraits", { Text = "Decline trait deals", Default = false,
+        Tooltip = "Presses NO DEAL on every trait offer, also on the free one at the start of a run" })
+    D:AddToggle("DondPromote", { Text = "Pick max level promotions", Default = true,
+        Tooltip = "A unit that hits its max level turns into another one, and the floor waits until you pick. This picks the strongest, while Auto next floor or this tab's Auto upgrade is on." })
+    local odds = Rules.noDeal
+    if odds then
+        D:AddLabel(("No Deal is a gamble: about %d%% good, %d%% jackpot, %d%% curse and %d%% bad. The curse chance grows to %d%% as you climb.")
+            :format(odds.good * 100, odds.jackpot * 100, odds.curse * 100, odds.bad * 100, odds.curseMax * 100), true)
+    end
+    labels.dondDeal = D:AddLabel("Last deal: -", true)
+
+    local I = tab:AddRightGroupbox("Info", "info")
+    for _, key in ipairs({ "dondFloor", "dondChips", "dondCurses", "dondCount" }) do labels[key] = I:AddLabel("-", true) end
+
+    -- traits per slot of the run
+    local slotBoxes, ownBoxes, filling, refresh = {}, {}, false, nil
+    local V = tab:AddLeftGroupbox("Custom traits", "sparkles")
+    V:AddToggle("DondTraits", { Text = "Custom traits", Default = false, Risky = true,
+        Tooltip = "The run's units get the traits you pick for their slot, on every floor" })
+    V:AddLabel("Pick traits per slot. They're used on every floor by themselves, there's nothing to apply. When a deal upgrades a unit or fuses two into one, the new unit takes over the slot and its traits. New runs use the same slots.", true)
+    local copyAll = V:AddButton({ Text = "Copy slot 1 to every slot", DoubleClick = true, Func = function()
+        for slot = 2, TEAM do Dond.traits[slot] = table.clone(Dond.traits[1]) end
+        refresh()
+    end })
+    for slot = 1, TEAM do
+        local box = { group = tab:AddLeftGroupbox("Slot " .. slot) }
+        box.info = box.group:AddLabel("", true)
+        box.showTraits = traitRows(box.group, "Slot_Dond" .. slot .. "_", "trait slot", "Trait", function() return Dond.traits[slot] end,
+            function() refresh() end)
+        slotBoxes[slot] = box
+    end
+
+    -- your own team
+    local W = tab:AddLeftGroupbox("Custom units", "users")
+    W:AddToggle("DondOwn", { Text = "Custom units", Default = false, Risky = true,
+        Tooltip = "Brings units from your inventory to every floor instead of the run's units" })
+    labels.dondOwn = W:AddLabel("", true)
+    W:AddButton({ Text = "Add unit slot", Func = function()
+        if #Dond.own >= TEAM then return notify(("%d units is the most"):format(TEAM)) end
+        table.insert(Dond.own, { id = false, traits = {} })
+        refresh()
+    end }):AddButton({ Text = "Remove unit slot", Func = function()
+        table.remove(Dond.own)
+        refresh()
+    end })
+    for i = 1, TEAM do
+        local box = { group = tab:AddLeftGroupbox("Unit " .. i) }
+        box.unit = box.group:AddDropdown("Slot_DondUnit" .. i, { Text = "Unit", Values = {}, AllowNull = true, Searchable = true,
+            FormatDisplayValue = unitName, FormatListValue = unitName,
+            Callback = function(id)
+                local mine, count = Dond.own[i], Dond.memory.count
+                if filling or not mine or mine.id == (id or false) then return end
+                for j, other in ipairs(Dond.own) do
+                    if id and j ~= i and other.id == id then -- it's in another slot: the two change places
+                        Dond.own[i], Dond.own[j] = other, mine
+                        count["C" .. i], count["C" .. j] = count["C" .. j], count["C" .. i]
+                        return refresh()
+                    end
+                end
+                -- it comes with its real traits, unless you already picked others for this slot
+                if sameList(filled(mine.traits), mine.id and savedTraits(mine.id) or {}) then
+                    mine.traits = table.clone(id and savedTraits(id) or {})
+                end
+                mine.id, count["C" .. i] = id or false, nil
+                refresh()
+            end })
+        box.info = box.group:AddLabel("", true)
+        box.showTraits = traitRows(box.group, "Slot_DondOwn" .. i .. "_", "trait slot", "Trait", function() return Dond.own[i] and Dond.own[i].traits or {} end,
+            function() refresh() end)
+        ownBoxes[i] = box
+    end
+
+    function refresh()
+        local own, traits, here = T("DondOwn") == true, T("DondTraits") == true, {}
+        for _, u in ipairs(roster()) do here[u.slot] = u end
+        copyAll:SetVisible(traits and not own)
+        for slot, box in ipairs(slotBoxes) do
+            local shown, u = traits and not own, here[slot]
+            box.group:SetVisible(shown) -- first: a hidden box doesn't grow with its rows
+            if shown then
+                box.group:SetDescription(u and unitName(u.id) or "empty right now")
+                box.showTraits()
+                box.info:SetText(u and giveText(u.id, Dond.traits[slot], u.traits) or "No unit has this slot at the moment. It's used again in the next run.")
+            end
+        end
+        local list, usable = inventory(), 0
+        for i, box in ipairs(ownBoxes) do
+            local u = Dond.own[i]
+            box.group:SetVisible(own and u ~= nil)
+            if u and owned(u.id) then usable += 1 end
+            if own and u then
+                filling = true -- a unit that's gone from the list stays picked
+                box.unit:SetValues(list)
+                box.unit:SetValue(table.find(list, u.id) and u.id or nil)
+                filling = false
+                box.showTraits()
+                box.info:SetText(owned(u.id) and ownText(u) or u.id and unitName(u.id) .. " isn't in your inventory, so it's left out"
+                    or "Pick a unit from your inventory")
+            end
+        end
+        setLabel("dondOwn", not own and "Off: the floors are played with the units the run gives you."
+            or usable == 0 and "Add a unit slot and pick a unit from your inventory. Until then the run's units are used."
+            or ("Your %s used on every floor from the next one on. The auto play on the right places them. A unit starts out with its real traits, and you can change them in its box.")
+                :format(usable == 1 and "unit is" or usable .. " units are"))
+    end
+    Dond.refresh = refresh
+    for _, name in ipairs({ "DondTraits", "DondOwn" }) do
+        Toggles[name]:OnChanged(function()
+            Dond.sync()
+            syncTraits()
+            refresh()
+        end)
+    end
+    Toggles.DondNext:OnChanged(function() Dond.missed = 0 end)
+
+    Dond.play = newAutoPlay({
+        tab = tab,
+        title = "Auto play: ",
+        pre = "Dond",
+        about = "Only for Deal or No Deal. The Auto Play tab keeps its own settings for every other run.",
+        elsewhere = "Waiting: this run uses the Auto Play tab",
+        mine = isDond,
+        team = Dond.team,
+        most = mostCopies,
+        placeAny = true, -- a floor is over in 5 waves: no time to save up for the first unit
+        unitOf = placedUnit,
+        busy = function() return screen("Promo") ~= nil end,
+        memory = Dond.memory,
+    })
+
+    loop(0.25, dondStep)
+    loop(0.5, function()
+        local run = liveRun() or CS.Data.dond
+        if type(run) == "table" and run.floor then
+            setLabel("dondFloor", ("%s: %d%s"):format(isDond() and "Floor" or "Next floor", run.floor,
+                run.floor > Rules.floors and " (infinite mode)" or " of " .. Rules.floors))
+            setLabel("dondChips", ("Chips: %d"):format(run.yen or 0))
+            setLabel("dondCurses", "Curses: " .. curses(run))
+        else
+            setLabel("dondFloor", "No run yet: open the tower to start one")
+            setLabel("dondChips", "Chips: -")
+            setLabel("dondCurses", "Curses: -")
+        end
+        setLabel("dondCount", ("Since the hub started:\nFloors beaten: %d%s\nRuns lost: %d\nNew runs after your floor: %d"):format(Dond.won,
+            Dond.highest > 0 and " (highest: " .. Dond.highest .. ")" or "", Dond.lost, Dond.restarts))
+        -- a deal or a summon changes what the boxes show
+        local key = {}
+        for _, u in ipairs(roster()) do table.insert(key, u.slot .. u.id .. table.concat(u.traits, ",")) end
+        for _, id in ipairs(inventory()) do table.insert(key, id) end
+        key = table.concat(key, " ")
+        if key ~= Dond.shown then
+            Dond.shown = key
+            refresh()
+        end
+    end)
+end
+
+if Rules then
+    buildDond()
+else
+    Tabs.Dond:AddLeftGroupbox("Deal or No Deal"):AddLabel("This mode isn't in the game right now.", true)
 end
 
 ------------------------------------------------------------------------
@@ -1401,7 +2278,8 @@ function Hub.Unload()
     stopRecording()
     Hub.Running = false
     if CS.traitsFor == customTraits then CS.traitsFor = realTraits end
-    pcall(clearArea)
+    Dond.sync(true)
+    for _, auto in pairs({ normalPlay, Dond.play }) do pcall(auto.clearArea) end
     blockKick(false)
     for _, c in ipairs(Hub.Connections) do pcall(function() c:Disconnect() end) end
     pcall(function() Library:Unload() end)
@@ -1419,10 +2297,12 @@ ThemeManager:SetLibrary(Library)
 ThemeManager:SetFolder(DIR)
 ThemeManager:ApplyToTab(Tabs.Settings)
 
--- everything but the record switch is remembered
+-- everything but the record switch is remembered (traits, custom units and
+-- the slots of Deal or No Deal have their own lists)
 local NO_SAVE = { MacroRecord = true, MacroNew = true, MenuKeybind = true }
 local function saveable(k, v)
-    if NO_SAVE[k] or k:find("^Slot_") or k:find("^ThemeManager_") then return false end
+    if NO_SAVE[k] or k:find("^Slot_") or k:find("^ThemeManager_")
+        or k:find("^DondLimit_") or k:find("^DondPrio%d") or k:find("^DondOrder%d") then return false end
     local t = typeof(v)
     return t == "string" or t == "number" or t == "boolean"
 end
@@ -1435,6 +2315,7 @@ local function saveState()
         if op.Type ~= "KeyPicker" and op.Type ~= "ColorPicker" and saveable(k, op.Value) then d.o[k] = op.Value end
     end
     for id in pairs(Traits.edited) do d.traits[id] = Traits.slots[id] end
+    d.dond = Dond.save()
     local s = HttpService:JSONEncode(d)
     if s ~= lastSaved then
         lastSaved = s
